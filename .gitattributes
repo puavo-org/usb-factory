@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) Opinsys Oy 2025-2026
+
+# Auto detect text files and perform LF normalization
+* text=auto eol=lf

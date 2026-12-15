@@ -1,0 +1,126 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) Opinsys Oy 2025-2026
+#
+# Assign disk images to USB ports and inspect write and verification jobs.
+# Only the slot map survives a restart. All clients share the same state.
+interface org.puavo.UsbFactory
+
+# The display name, expected SHA-256 digest and size in bytes recorded at
+# assignment. The daemon keeps the file open; it does not copy the image.
+type Image (path: string, checksum: string, size: int)
+
+# A slot number identifies one or more USB port paths, not a disk. Distinct
+# paths on one connector can belong to different slots, notably on Windows.
+# With no disk present, mediaStatus is noMedia and devnode is absent. With a
+# disk present, busy means a job is active and ready means none is active.
+# Use ListJobs, not mediaStatus, to determine whether a write succeeded.
+type Slot (
+  slot: int,
+  paths: []string,
+  devnode: ?string,
+  mediaStatus: (noMedia, ready, busy),
+  image: ?Image
+)
+
+# A job failure is a result, not a Varlink error reply. See usb-factory(8)
+# for the values of kind. The fields in details depend on kind.
+type Failure (kind: string, details: ?object)
+
+# Only failure has details.
+type Outcome (status: (success, failure), details: ?Failure)
+
+# For active jobs, bytesDone and etaSeconds refer to the current phase.
+# bytesTotal is the image size, excluding padding. etaSeconds is absent
+# until an estimate is available. For completed jobs, outcome gives the
+# result and finished is the completion time in seconds since the Unix epoch.
+type JobState (
+  status: (active, completed),
+  phase: ?(writing, verifying),
+  bytesDone: ?int,
+  bytesTotal: ?int,
+  etaSeconds: ?int,
+  outcome: ?Outcome,
+  finished: ?int
+)
+
+# Track an insertion by its UUID (id). Slot numbers and device names recur.
+type Job (id: string, slot: int, devnode: string, state: JobState)
+
+# Return the saved map in slot number order, even during calibration.
+method ListSlots() -> (slots: []Slot)
+
+# Replace the assignment on an empty slot. Each subsequent insertion starts
+# a write without confirmation unless calibration is in progress.
+#
+# Supply a readable, nonempty regular file. Do not modify it while assigned.
+# On Unix, image is the zero-based index of the descriptor passed with this
+# request via SCM_RIGHTS. On Linux, open it without O_DIRECT or O_PATH.
+# On Windows, image is a handle in the calling process. Allow shared read
+# access and keep the handle open until the reply.
+#
+# path is a display name of at most 4096 UTF-8 bytes, never opened by the
+# daemon. checksum is the expected SHA-256 digest as 64 hexadecimal digits.
+# The daemon checks the copy on the disk, not the file at assignment time.
+method SetImage(slot: int, image: int, path: string, checksum: string) -> ()
+
+# Remove the assignment and request cancellation of any active job. Check
+# ListJobs for completion; the reply does not mean that I/O has stopped.
+method Reset(slot: int) -> ()
+
+# Request cancellation without removing the assignment. Like Reset, this
+# does not wait for the job to finish.
+method Stop(slot: int) -> ()
+
+# Return active jobs in slot order, then up to 1000 completed jobs, newest
+# first. A failed insertion can appear here without ever appearing as active.
+method ListJobs() -> (jobs: []Job)
+
+# Forget completed jobs on all slots. Leave active jobs and assignments alone.
+method ClearJobs() -> ()
+
+# Call with more when no job or calibration is active. The first reply gives
+# the session UUID. Each new slot adds a reply with its number (starting at
+# 1) and paths. Insertions do not start jobs during calibration. Closing the
+# stream before saving discards the proposed map.
+method Calibrate() -> (session: string, slot: ?int, paths: ?[]string)
+
+# From a second connection, save this session's nonempty map and clear all
+# assignments. On success the final Calibrate reply contains only session.
+# After SlotMapFailed, use ListSlots to check which map is in effect.
+method FinishCalibration(session: string) -> ()
+
+# The slot is not in the saved map or changed during assignment.
+error SlotNotFound(slot: int)
+
+# A disk occupies the slot. Remove it before calling SetImage.
+error SlotInUse(slot: int)
+
+# No file was supplied at the specified index, or the Windows handle was zero.
+error MissingImageFile()
+
+# The daemon could not use the supplied file as an image.
+error ImageAccessFailed(path: string, reason: string)
+
+# The daemon could not determine whether the slot was empty.
+error DeviceIoFailed(context: string)
+
+# Calibrate requires a streaming call.
+error CalibrationRequiresMore()
+
+# Another calibration session is active.
+error CalibrationInProgress()
+
+# No active calibration matches the supplied session UUID.
+error NotCalibrating()
+
+# Wait for all jobs to finish before starting calibration.
+error JobsActive()
+
+# The session has not recorded a slot yet.
+error NoSlotsCalibrated()
+
+# Saving the map failed. A directory sync can fail after replacement.
+error SlotMapFailed(reason: string)
+
+# An internal operation failed.
+error Internal(reason: string)

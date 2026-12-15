@@ -1,0 +1,341 @@
+.\" SPDX-License-Identifier: GPL-2.0-or-later
+.\" Copyright (c) Opinsys Oy 2025-2026
+.TH USB-FACTORY 8 2026-12-15 "USB Factory" "System Administration"
+.SH NAME
+usb-factory \- write and verify disk images on USB mass storage devices
+.SH SYNOPSIS
+.B usb-factory
+.RB [ \-\-help " | " \-\-version ]
+.SH DESCRIPTION
+.B usb-factory
+runs in the foreground and waits for USB disks to be inserted.
+A client assigns a disk image to a \fIslot\fP,
+a number that identifies one or more USB port paths.
+When a disk is inserted into the slot,
+the daemon writes the image to the disk and verifies the copy.
+The assignment remains in effect for subsequent insertions.
+.PP
+.B The daemon overwrites disks without asking for confirmation.
+It selects the image by port, not by the make, model,
+or serial number of the disk.
+An external hard disk or SSD can be overwritten just like a USB stick.
+.SS Slots
+Calibration associates each slot number with one or more USB port paths.
+For example, the same connector may have a USB 2 path and a USB 3 path.
+If the system reports that the ports share a connector,
+the daemon assigns both paths to the same slot.
+Otherwise each path must be calibrated separately.
+.PP
+The daemon reads the slot map at startup.
+A missing file means that no slots have been calibrated.
+An unreadable or invalid map prevents startup.
+The daemon records disks already present without starting jobs.
+It does not save image assignments or job history across restarts.
+.SS Writing and verification
+An insertion starts a job only if the slot has an assigned image
+and calibration is not in progress.
+Jobs on different slots can run concurrently.
+Only one job at a time can write to a given slot.
+.PP
+The daemon checks the image size against the size recorded at assignment
+and checks that the target disk is still present and large enough.
+It writes from offset zero, pads a partial final block with zeros,
+and flushes the disk.
+It then reads back as many bytes as there are in the image
+and compares their SHA-256 digest with the digest supplied by the client.
+The comparison excludes the padding.
+The daemon neither erases nor verifies subsequent blocks.
+.PP
+Removing a disk interrupts its job.
+An interrupted write can leave a partially written disk.
+The daemon does not retry failed jobs or restore the previous contents.
+.SS Control interface
+Clients call methods of the Varlink interface
+.B org.puavo.UsbFactory
+on the local socket or named pipe listed in FILES.
+Any client that can connect can call every method.
+A request is a JSON object terminated by a null byte.
+The limit is 65536 bytes including the terminator.
+On UNIX systems a request can carry up to four file descriptors.
+The daemon handles at most 64 connections at a time.
+.PP
+The following methods report or change the slot map:
+.TP
+.B Calibrate
+Start a new map with no slots.
+Set the Varlink \fBmore\fP flag and keep the connection open.
+The first reply contains a session UUID in \fIsession\fP.
+Insert a disk into each port in turn.
+Each new slot produces a reply containing \fIsession\fP,
+the slot number (\fIslot\fP), and the port paths (\fIpaths\fP).
+Numbers start at 1, in order of insertion.
+A path already in the new map produces no further reply.
+.IP
+Only one session can run at a time.
+Calibration cannot start while a job is active.
+During calibration, insertions do not start jobs.
+Closing the connection before saving discards the proposed map.
+.TP
+.B FinishCalibration
+On a second connection, pass the UUID in \fIsession\fP.
+The new map must contain at least one slot.
+Saving replaces the entire previous map and clears all image assignments.
+The final reply to \fBCalibrate\fP contains only \fIsession\fP.
+.IP
+If the call fails with \fBSlotMapFailed\fP,
+check the current map and assignments with \fBListSlots\fP.
+On UNIX systems, synchronizing the directory can fail
+after the new map has replaced the old one.
+In that case both calls report the error.
+.TP
+.B ListSlots
+Return the saved slots in numerical order, not the proposed map.
+Each entry lists the port paths.
+It includes \fIimage\fP if an image is assigned
+and \fIdevnode\fP if a disk is present.
+The \fImediaStatus\fP field is \fBnoMedia\fP if no disk is present,
+\fBbusy\fP if a disk is present and the slot has an active job,
+and \fBready\fP otherwise.
+A status of \fBready\fP does not indicate that verification succeeded.
+.PP
+The following methods take a slot number in \fIslot\fP:
+.TP
+.B SetImage
+Assign an image to an empty slot, replacing any previous assignment.
+If a disk is present, the call fails with \fBSlotInUse\fP.
+A successful reply confirms the assignment, not a write.
+The additional parameters are:
+.RS
+.TP
+.I image
+A readable, nonempty regular file.
+On UNIX systems, pass the file descriptor with \fBSCM_RIGHTS\fP
+(see \fBunix\fP(7)).
+Supply its zero-based index among the descriptors in this request,
+not its number in the client process.
+On Linux, open the file without \fBO_DIRECT\fP or \fBO_PATH\fP.
+On Windows, supply the numeric handle in the calling process.
+Allow shared read access and keep the handle open until the reply.
+.TP
+.I path
+A display name of at most 4096 UTF-8 bytes.
+The daemon never opens this pathname.
+.TP
+.I checksum
+The expected SHA-256 digest of the image as 64 hexadecimal digits.
+.RE
+.TP
+.B Stop
+Request cancellation of the current job, if any.
+Keep the assignment for the next insertion.
+.TP
+.B Reset
+Remove the assignment and request cancellation of any current job.
+Neither \fBStop\fP nor \fBReset\fP waits for the job to finish.
+Use \fBListJobs\fP to check for completion before removing the disk.
+.PP
+The following methods operate on jobs from all slots:
+.TP
+.B ListJobs
+Return active jobs in slot order,
+followed by up to 1000 completed jobs, most recent first.
+Each job has a unique \fIid\fP, a slot number, a device name,
+and a \fIstate\fP object.
+A job that fails to start can appear only in the completed list.
+.IP
+While \fIstate.status\fP is \fBactive\fP,
+\fIphase\fP is either \fBwriting\fP or \fBverifying\fP.
+The fields \fIbytesDone\fP, \fIbytesTotal\fP,
+and the optional \fIetaSeconds\fP refer to the current phase.
+The byte count starts again at zero for verification.
+.IP
+When \fIstate.status\fP is \fBcompleted\fP,
+\fIstate.finished\fP gives the completion time in seconds since the Epoch.
+The value of \fIstate.outcome.status\fP is \fBsuccess\fP or \fBfailure\fP.
+For failures, see DIAGNOSTICS.
+.TP
+.B ClearJobs
+Discard completed jobs.
+This does not stop active jobs or change assignments.
+.SS Shutdown
+On receipt of \fBSIGINT\fP or \fBSIGTERM\fP on UNIX systems,
+or Ctrl+C in the Windows console,
+the daemon interrupts active jobs and waits for them to stop before exiting.
+.SH OPTIONS
+.TP
+.B \-\-help
+Print usage information and exit.
+.TP
+.B \-\-version
+Print the program name and version and exit.
+.SH EXIT STATUS
+Zero on normal shutdown, nonzero on error.
+A failed job does not terminate the daemon or set its exit status.
+.SH ENVIRONMENT
+.TP
+.B RUST_LOG
+Log filter.
+The default is \fBinfo\fP.
+The daemon writes messages to standard error and,
+on Linux, to the systemd journal if available.
+.TP
+.B LOCALAPPDATA
+On Windows, the base directory for the slot map.
+.SH FILES
+.TP
+.I /run/usb-factory.sock
+Linux control socket.
+The supplied \fBusb-factory.socket\fP unit sets the owner to root,
+the group to \fBusb-factory\fP, and the mode to 0660.
+The first connection starts \fBusb-factory.service\fP.
+Without socket activation the daemon creates the socket with mode 0660
+but does not set its group.
+.TP
+.I /var/lib/usb-factory/slots.json
+Linux slot map.
+.TP
+.I /var/run/usb-factory.sock
+macOS control socket, mode 0600.
+.TP
+.I /var/db/usb-factory/slots.json
+macOS slot map.
+.TP
+.I \e\e.\epipe\eorg.puavo.UsbFactory
+Windows named pipe for administrators and LocalSystem.
+.TP
+.I %LOCALAPPDATA%\eusb-factory\eslots.json
+Windows slot map for the account running the daemon.
+.SH NOTES
+.SS Linux
+The daemon monitors whole disks of nonzero capacity on USB mass storage
+interfaces using \fBudev\fP(7).
+A port path consists of the controller path,
+the USB revision of the root hub, and the chain of port numbers.
+It does not depend on USB bus numbering.
+.PP
+Writing requires Linux 5.15 or later and access to \fBio_uring\fP(7).
+The daemon opens the disk with \fBO_EXCL\fP and \fBO_DIRECT\fP.
+It compares the disk sequence number and capacity of the open device
+with those recorded at insertion.
+The logical block size must be a power of two no greater than 4096 bytes.
+.SS macOS and Windows
+On these systems the daemon compares disk inventories at intervals of
+half a second.
+If a scan fails or a port is ambiguous,
+the daemon retains the last complete inventory.
+Wait for each removal to appear in \fBListSlots\fP before reinserting a disk.
+.PP
+On macOS, run the daemon as root.
+It identifies external USB disks by the host port in the I/O Registry
+and locks the raw disk exclusively.
+.PP
+On Windows, run the daemon as an administrator.
+It identifies USBSTOR and UASPStor disks by PCI and USB location paths
+and excludes the disks containing Windows and the boot partition.
+USB 2 and USB 3 paths are not paired.
+Distinct paths on the same connector need separate image assignments.
+The daemon opens the disk for unbuffered I/O and locks its volumes.
+It examines all volumes to identify those on the target disk.
+An inaccessible or spanned volume can prevent a write even on another disk.
+.SH CAVEATS
+Check the slot map after moving a hub or changing the USB topology.
+Only grant control access to users who may overwrite disks on this host.
+.PP
+The daemon keeps the image file open, not a copy of its contents.
+Do not modify an assigned file in place.
+Verification occurs after the write.
+It does not authenticate the image or detect a bad digest before writing.
+.SH DIAGNOSTICS
+A Varlink error reports a failed method call.
+A job failure instead appears in \fIstate.outcome.details.kind\fP
+in the reply to \fBListJobs\fP.
+The following values are defined:
+.TP
+.B ChecksumMismatch
+The digest of the data read from the disk differs from the supplied digest.
+.TP
+.B DeviceBusy
+The daemon could not obtain exclusive access to the disk.
+Check for mounted file systems and other users of the device.
+The daemon does not unmount disks.
+.TP
+.B DeviceDetached
+The disk was removed or replaced before or during the job.
+.TP
+.B DeviceIoFailed
+The daemon could not open, validate, read, write, or flush the disk.
+.TP
+.B ImageAccessFailed
+The image could not be read, or its size changed after assignment.
+.TP
+.B InsufficientStorage
+The image does not fit on the disk.
+.TP
+.B Internal
+An internal operation failed, for example, creation of an I/O ring.
+.TP
+.B InterruptedByCommand
+A client called \fBStop\fP or \fBReset\fP.
+.TP
+.B InterruptedByShutdown
+The daemon began shutting down.
+.TP
+.B SlotBusy
+A new insertion occurred before the previous job on the slot stopped.
+Wait for it to finish before reinserting the disk.
+.TP
+.B VerificationUnexpectedEof
+The disk returned fewer bytes than expected during verification.
+.SH EXAMPLES
+On Linux, inspect the interface and list the saved slots
+with \fBvarlinkctl\fP(1) from systemd 258 or later:
+.PP
+.in +4n
+.EX
+sock=/run/usb-factory.sock
+api=org.puavo.UsbFactory
+varlinkctl introspect "$sock" "$api"
+varlinkctl call "$sock" "$api.ListSlots" \(aq{}\(aq
+.EE
+.in
+.PP
+Assign \fIdisk.img\fP to empty slot 1.
+The next disk inserted into this slot will be overwritten.
+Descriptor 3 is the first descriptor sent with the call,
+so its index is 0.
+.PP
+.in +4n
+.EX
+sum=$(sha256sum <disk.img) &&
+  printf \(aq{"slot":1, "image":0, "path":"disk.img",
+           "checksum":"%s"}\en\(aq "${sum%% *}" |
+  varlinkctl \-\-push\-fd=3 call "$sock" "$api.SetImage" \- 3<disk.img
+.EE
+.in
+.PP
+List jobs before and after insertion.
+Follow the new job ID for slot 1 until the job completes.
+.PP
+.in +4n
+.EX
+varlinkctl call "$sock" "$api.ListJobs" \(aq{}\(aq
+.EE
+.in
+.PP
+To prevent further writes on slot 1, remove its assignment:
+.PP
+.in +4n
+.EX
+varlinkctl call "$sock" "$api.Reset" \(aq{"slot":1}\(aq
+.EE
+.in
+.SH SEE ALSO
+.BR sha256sum (1),
+.BR varlinkctl (1),
+.BR fsync (2),
+.BR open (2),
+.BR systemd.socket (5),
+.BR sysusers.d (5),
+.BR io_uring (7),
+.BR udev (7),
+.BR unix (7)

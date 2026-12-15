@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) Opinsys Oy 2025-2026
+
+FROM registry.fedoraproject.org/fedora:44 AS openssl
+RUN dnf --setopt=tsflags= install -y mingw64-openssl mingw64-zlib
+
+FROM docker.io/library/rust:1.95
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        gcc-mingw-w64-x86-64-posix zip && rm -rf /var/lib/apt/lists/* && \
+    rustup target add x86_64-pc-windows-gnu && rustup component add clippy
+COPY --from=openssl /usr/x86_64-w64-mingw32/sys-root/mingw /opt/mingw
+COPY --from=openssl /usr/share/doc/mingw64-openssl/LICENSE.txt /opt/mingw/LICENSE.txt
+RUN awk 'NR == 1, /\*\// { print }' /opt/mingw/include/zlib.h > /opt/mingw/LICENSE-zlib.txt && \
+    grep -q 'Permission is granted' /opt/mingw/LICENSE-zlib.txt
+ENV RUSTUP_TOOLCHAIN=$RUST_VERSION \
+    X86_64_PC_WINDOWS_GNU_OPENSSL_DIR=/opt/mingw \
+    X86_64_PC_WINDOWS_GNU_OPENSSL_STATIC=0
