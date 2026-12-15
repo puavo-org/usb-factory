@@ -80,8 +80,10 @@ check_draft() {
 check_tag
 if ! id=$(release_id 2> "$work/error"); then
   [[ $(<"$work/error") == 'release not found' ]] || die "$(<"$work/error")"
+  git for-each-ref --format='%(contents:subject)%0a%0a%(contents:body)' \
+    "$ref" > "$work/notes"
   "$GH" release create "$version" --repo "$GH_REPO" --verify-tag --draft \
-    --notes-from-tag --title "usb-factory $version"
+    --notes-file "$work/notes" --title "usb-factory $version"
   id=$(release_id)
 fi
 [[ $id =~ ^[0-9]+$ ]] || die 'Invalid GitHub release ID.'
